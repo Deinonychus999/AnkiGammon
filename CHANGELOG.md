@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.20.1] - 2026-12-17
+
+### Fixed
+- Comments written in eXtreme Gammon now appear on the positions they were written for. When positions in a match were annotated out of order, comments could land on other positions, appear twice, or go missing. Matches imported that way are worth importing again.
+
 ## [1.20.0] - 2026-11-04
 
 ### Added
