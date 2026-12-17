@@ -192,64 +192,6 @@ class XGBinaryParser:
                     logger.info(f"Extracted {len(comments)} RTF comment documents from temp.xgc")
                     break
 
-            # Second pass: scan for large comment index gaps (gap > 2 indicates corruption)
-            comment_index_map = None
-            if comments:
-                comment_indices = []
-                file_version_scan = -1
-
-                for segment in xg_import.getfilesegment():
-                    if segment.type == xgimport.Import.Segment.XG_GAMEFILE:
-                        segment.fd.seek(0)
-
-                        while True:
-                            record = xgstruct.GameFileRecord(version=file_version_scan).fromstream(segment.fd)
-                            if record is None:
-                                break
-
-                            if isinstance(record, xgstruct.HeaderMatchEntry):
-                                file_version_scan = record.Version
-
-                            elif isinstance(record, xgstruct.MoveEntry):
-                                if record.CommentMove >= 0:
-                                    comment_indices.append(record.CommentMove)
-
-                            elif isinstance(record, xgstruct.CubeEntry):
-                                if record.CommentCube >= 0:
-                                    comment_indices.append(record.CommentCube)
-
-                # Detect corruption: gaps > 2 (small gaps <=2 are normal for comment edit history)
-                # Build cumulative offset for indices after large gaps
-                comment_index_map = {}
-                cumulative_offset = 0
-
-                if len(comment_indices) > 1:
-                    for i in range(1, len(comment_indices)):
-                        jump = comment_indices[i] - comment_indices[i-1]
-                        prev_idx = comment_indices[i-1]
-
-                        # Detect gaps >= 2, but treat gaps at the very beginning (index 0 or 1) as edit history
-                        is_beginning_gap = (prev_idx <= 1 and jump == 2)
-
-                        if jump >= 2 and not is_beginning_gap:
-                            gap_size = jump - 1  # e.g., 14→17 has a gap of 2 indices (15, 16)
-                            cumulative_offset += gap_size
-                            logger.warning(
-                                f"Comment index gap detected: {comment_indices[i-1]} -> {comment_indices[i]} "
-                                f"(gap: +{jump}, skipping {gap_size} indices)"
-                            )
-
-                        # Apply cumulative offset to this index and all subsequent ones
-                        if cumulative_offset > 0:
-                            original_idx = comment_indices[i]
-                            corrected_idx = original_idx - cumulative_offset
-                            comment_index_map[original_idx] = corrected_idx
-
-                if comment_index_map:
-                    logger.warning(
-                        f"Comment index corruption detected! Correcting {len(comment_index_map)} indices."
-                    )
-
             # For .xgp (single-position) exports, XG attaches a CubeEntry as
             # context whenever a MoveEntry is present — even when the user
             # saved from the move-analysis window and doesn't want the cube
@@ -313,7 +255,7 @@ class XGBinaryParser:
                         elif isinstance(record, xgstruct.MoveEntry):
                             try:
                                 decision = XGBinaryParser._parse_move_entry(
-                                    record, match_length, score_x, score_o, crawford, path.name, comments, comment_index_map, game_number
+                                    record, match_length, score_x, score_o, crawford, path.name, comments, game_number
                                 )
                                 if decision:
                                     decisions.append(decision)
@@ -325,7 +267,7 @@ class XGBinaryParser:
                                 continue
                             try:
                                 decision = XGBinaryParser._parse_cube_entry(
-                                    record, match_length, score_x, score_o, crawford, path.name, comments, comment_index_map, game_number
+                                    record, match_length, score_x, score_o, crawford, path.name, comments, game_number
                                 )
                                 if decision:
                                     decisions.append(decision)
@@ -430,7 +372,6 @@ class XGBinaryParser:
         crawford: bool,
         filename: str,
         comments: List[str] = None,
-        comment_index_map: dict = None,
         game_number: int = None
     ) -> Optional[Decision]:
         """
@@ -444,7 +385,6 @@ class XGBinaryParser:
             crawford: Crawford game flag
             filename: Source filename
             comments: List of comment strings from temp.xgc (optional)
-            comment_index_map: Mapping for corrupted indices (optional)
             game_number: Game number in the match (optional)
 
         Returns:
@@ -641,7 +581,7 @@ class XGBinaryParser:
         )
 
         # Extract comment from temp.xgc if available
-        note = XGBinaryParser._find_matching_comment(comments, move_entry.CommentMove, dice, comment_index_map)
+        note = XGBinaryParser._find_matching_comment(comments, move_entry.CommentMove)
         if note:
             logger.debug(f"Found comment for move entry: {note[:50]}...")
 
@@ -680,7 +620,6 @@ class XGBinaryParser:
         crawford: bool,
         filename: str,
         comments: List[str] = None,
-        comment_index_map: dict = None,
         game_number: int = None
     ) -> Optional[Decision]:
         """
@@ -1122,7 +1061,7 @@ class XGBinaryParser:
         )
 
         # Extract comment from temp.xgc if available
-        note = XGBinaryParser._find_matching_comment(comments, cube_entry.CommentCube, None, comment_index_map)
+        note = XGBinaryParser._find_matching_comment(comments, cube_entry.CommentCube)
         if note:
             logger.debug(f"Found comment for cube entry: {note[:50]}...")
 
@@ -1296,22 +1235,12 @@ class XGBinaryParser:
         return text if text else None
 
     @staticmethod
-    def _find_matching_comment(
-        comments: List[str],
-        assigned_comment_idx: int,
-        dice: Optional[Tuple[int, int]],
-        comment_index_map: dict = None,
-        search_window: int = 5
-    ) -> Optional[str]:
+    def _find_matching_comment(comments: List[str], assigned_comment_idx: int) -> Optional[str]:
         """
-        Get the comment for a move using the assigned index or corruption mapping.
+        Get the comment for a decision from its CommentMove/CommentCube index.
 
-        Args:
-            comments: List of all RTF comment documents
-            assigned_comment_idx: The CommentMove/CommentCube index from the entry
-            dice: Unused (kept for backwards compatibility)
-            comment_index_map: Optional mapping for correcting corrupted indices
-            search_window: Unused (kept for backwards compatibility)
+        The index points straight into temp.xgc's documents. It follows the order the
+        comments were written in, not the order of the game, so indices can jump.
 
         Returns:
             Cleaned comment text, or None if no comment found
@@ -1319,14 +1248,6 @@ class XGBinaryParser:
         if not comments or assigned_comment_idx < 0:
             return None
 
-        # If we have a corruption mapping, use it
-        if comment_index_map is not None and assigned_comment_idx in comment_index_map:
-            corrected_idx = comment_index_map[assigned_comment_idx]
-            if corrected_idx < len(comments):
-                return XGBinaryParser._clean_rtf_comment(comments[corrected_idx])
-            return None
-
-        # Otherwise use direct index lookup
         if assigned_comment_idx < len(comments):
             return XGBinaryParser._clean_rtf_comment(comments[assigned_comment_idx])
 
