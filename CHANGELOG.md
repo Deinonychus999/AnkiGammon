@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.21.0] - 2026-12-18
+
+### Added
+- Decks can be dragged in the deck tree. Drop a deck on another deck's row to make it a subdeck, between two decks to reorder it (a line shows where it will land, and moving sideways picks how deep), or on empty space to make it a top-level deck. Its subdecks and positions come along. Your deck order is kept the next time you open AnkiGammon.
+
+### Changed
+- The Move to Deck menu lists decks in the same order and nesting as the deck tree.
+- Dragging positions now outlines the deck they will land in.
+
+### Fixed
+- Renaming a deck now takes its subdecks with it, instead of leaving them under the old name.
+
 ## [1.20.1] - 2026-12-17
 
 ### Fixed
