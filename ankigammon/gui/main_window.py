@@ -201,6 +201,7 @@ class MainWindow(QMainWindow):
         for deck_name in settings.saved_deck_names:
             if deck_name != settings.deck_name:
                 self.deck_manager.create_deck(deck_name)
+        self.deck_manager.restore_order(settings.saved_deck_names)
         scheme = get_scheme(settings.color_scheme)
         if settings.swap_checker_colors:
             scheme = scheme.with_swapped_checkers()

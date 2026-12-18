@@ -7,7 +7,9 @@ from PySide6.QtWidgets import (
     QDialog, QMessageBox, QInputDialog
 )
 from PySide6.QtCore import Qt, Signal, Slot, QMimeData, QPoint
-from PySide6.QtGui import QAction, QKeyEvent, QFont, QColor, QBrush
+from PySide6.QtGui import (
+    QAction, QKeyEvent, QFont, QFontMetrics, QColor, QPainter, QPen, QDrag, QPixmap
+)
 import qtawesome as qta
 
 from ankigammon.models import Decision
@@ -17,6 +19,7 @@ from ankigammon.gui.dialogs.note_dialog import NoteEditDialog
 from ankigammon.gui import silent_messagebox
 
 MIME_TYPE = "application/x-ankigammon-positions"
+DECK_MIME_TYPE = "application/x-ankigammon-decks"
 
 
 class DeckTreeItem(QTreeWidgetItem):
@@ -31,9 +34,10 @@ class DeckTreeItem(QTreeWidgetItem):
 
         self._update_display(count)
 
-        # All deck items accept drops (auto-creates the deck if virtual)
+        # Dropping onto a virtual deck creates it
         self.setFlags(
-            Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDropEnabled
+            Qt.ItemIsEnabled | Qt.ItemIsSelectable
+            | Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled
         )
 
     def _update_display(self, count: int) -> None:
@@ -82,7 +86,8 @@ class PositionTreeItem(QTreeWidgetItem):
 class DeckTreeWidget(QTreeWidget):
     """Tree widget showing decks with positions as children.
 
-    Supports drag-and-drop of positions between decks, context menus
+    Supports drag-and-drop of positions between decks and of decks within
+    the hierarchy, context menus
     for deck/position management, and inline deck renaming.
 
     Signals:
@@ -101,7 +106,13 @@ class DeckTreeWidget(QTreeWidget):
         super().__init__(parent)
         self.deck_manager = deck_manager
         self.settings = settings
+        self._drop_mode: Optional[str] = None
         self._drop_target_item: Optional[DeckTreeItem] = None
+        self._drop_parent: Optional[str] = None
+        self._drop_before: Optional[str] = None
+        self._drop_cursor: Optional[QPoint] = None
+        self._drop_line: Optional[QPoint] = None
+        self._dragged_items: list = []
 
         # Single column tree
         self.setHeaderHidden(True)
@@ -168,11 +179,7 @@ class DeckTreeWidget(QTreeWidget):
         # Map of full deck path -> tree item (for nesting)
         node_map: dict = {}
 
-        # Sort deck names so parents (fewer :: separators) come before children
-        deck_names = sorted(
-            self.deck_manager.get_deck_names(),
-            key=lambda n: n.count("::")
-        )
+        deck_names = self._tree_order(self.deck_manager.get_deck_names())
 
         for deck_name in deck_names:
             decisions = self.deck_manager.get_deck_decisions(deck_name)
@@ -222,6 +229,25 @@ class DeckTreeWidget(QTreeWidget):
                 item_to_select = first_deck
         if item_to_select:
             self._set_current_item_keeping_collapsed(item_to_select)
+
+    @staticmethod
+    def _tree_order(deck_names: List[str]) -> List[str]:
+        """Parents before children; siblings by where their subtree first appears.
+
+        Keying a node on its subtree's first appearance (not its own) places
+        hierarchy-only parents, which have no entry of their own.
+        """
+        first: dict = {}
+        for i, name in enumerate(deck_names):
+            parts = name.split("::")
+            for depth in range(1, len(parts) + 1):
+                first.setdefault("::".join(parts[:depth]), i)
+
+        def key(name: str) -> tuple:
+            parts = name.split("::")
+            return tuple(first["::".join(parts[:d])] for d in range(1, len(parts) + 1))
+
+        return sorted(deck_names, key=key)
 
     def _iter_deck_items(self):
         """Yield every DeckTreeItem in the tree, parents before children."""
@@ -434,109 +460,386 @@ class DeckTreeWidget(QTreeWidget):
     # -- Drag & Drop --
 
     def mimeData(self, items: list) -> QMimeData:
-        """Provide MIME data for dragged position items."""
+        """Mark the drag as a deck move if a deck was dragged, else a position move.
+
+        Position drops read selectedItems(); deck drops carry the deck paths.
+        """
         data = QMimeData()
-        # We just set our custom type as a marker; actual data is
-        # retrieved from selectedItems() in dropEvent
-        data.setData(MIME_TYPE, b"positions")
+        decks = self._outermost_decks(items)
+        if decks:
+            data.setData(DECK_MIME_TYPE, "\n".join(decks).encode("utf-8"))
+        else:
+            data.setData(MIME_TYPE, b"positions")
         return data
 
     def mimeTypes(self) -> list:
-        return [MIME_TYPE]
+        return [MIME_TYPE, DECK_MIME_TYPE]
+
+    @staticmethod
+    def _outermost_decks(items: list) -> List[str]:
+        """Deck paths among items, leaving out any nested under another of them."""
+        names = [i.deck_name for i in items if isinstance(i, DeckTreeItem)]
+        return [
+            n for n in names
+            if not any(n.startswith(other + "::") for other in names)
+        ]
+
+    @staticmethod
+    def _dragged_decks(event) -> List[str]:
+        raw = bytes(event.mimeData().data(DECK_MIME_TYPE)).decode("utf-8")
+        return [n for n in raw.split("\n") if n]
+
+    def _target_deck_at(self, point: QPoint) -> Optional['DeckTreeItem']:
+        item = self.itemAt(point)
+        if isinstance(item, PositionTreeItem):
+            item = item.parent()
+        return item if isinstance(item, DeckTreeItem) else None
+
+    def _set_drop_target(self, mode: Optional[str] = None,
+                         item: Optional['DeckTreeItem'] = None,
+                         new_parent: Optional[str] = None, before: Optional[str] = None,
+                         cursor: Optional[QPoint] = None,
+                         line: Optional[QPoint] = None) -> None:
+        """mode is "into", "between", "top" or None (no valid drop).
+
+        "between" draws a line from `line` (its left end) across the viewport.
+        """
+        self._drop_mode = mode
+        self._drop_target_item = item
+        self._drop_parent = new_parent
+        self._drop_before = before
+        self._drop_cursor = cursor
+        self._drop_line = line
+        self.viewport().update()
+
+    def _clear_drop_target(self) -> None:
+        self._set_drop_target()
+
+    @staticmethod
+    def _row_depth(item: QTreeWidgetItem) -> int:
+        depth = 0
+        parent = item.parent()
+        while parent is not None:
+            depth += 1
+            parent = parent.parent()
+        return depth
+
+    def _last_visible_row(self, item: Optional[QTreeWidgetItem]) -> Optional[QTreeWidgetItem]:
+        """The bottom row of item's visible subtree (of the whole tree for None)."""
+        if item is None:
+            if self.topLevelItemCount() == 0:
+                return None
+            item = self.topLevelItem(self.topLevelItemCount() - 1)
+        while item.isExpanded() and item.childCount() > 0:
+            item = item.child(item.childCount() - 1)
+        return item
+
+    def _plan_deck_drop(self, point: QPoint, dragged: List[str]) -> Optional[dict]:
+        """Where dropping the dragged decks at point would put them, or None if nowhere.
+
+        The middle of a deck row (or any position row) means into that deck;
+        the top or bottom third of a deck row means the gap above or below it,
+        or into that deck when the gap has no place for it; empty space means
+        the end of the top level.
+        """
+        def inside_dragged(name: Optional[str]) -> bool:
+            return name is not None and any(
+                name == d or name.startswith(d + "::") for d in dragged)
+
+        item = self.itemAt(point)
+        if isinstance(item, DeckTreeItem):
+            rect = self.visualItemRect(item)
+            edge = max(4, rect.height() // 3)
+            plan = None
+            if point.y() < rect.top() + edge:
+                plan = self._plan_gap(self.itemAbove(item), item, point, inside_dragged)
+            elif point.y() > rect.bottom() - edge:
+                plan = self._plan_gap(item, self.itemBelow(item), point, inside_dragged)
+            if plan:
+                return plan
+        elif isinstance(item, PositionTreeItem):
+            item = item.parent()
+
+        if not isinstance(item, DeckTreeItem):
+            if {d.count("::") for d in dragged} == {0}:
+                return None
+            return {"mode": "top", "item": None, "new_parent": None, "before": None}
+
+        current_parents = {d.rsplit("::", 1)[0] if "::" in d else None for d in dragged}
+        if current_parents == {item.deck_name} or inside_dragged(item.deck_name):
+            return None
+        return {"mode": "into", "item": item, "new_parent": item.deck_name, "before": None}
+
+    def _plan_gap(self, above: Optional[QTreeWidgetItem], below: Optional[QTreeWidgetItem],
+                  point: QPoint, inside_dragged) -> Optional[dict]:
+        """Plan a drop into the gap between two visible rows, or None if none fits.
+
+        A gap only places decks beside existing subdecks: becoming the first
+        subdeck of a deck, or one of a collapsed deck, takes a drop on its
+        row. The indent column under the cursor picks among the depths left.
+        """
+        if above is None:
+            deepest = 0
+        elif isinstance(above, DeckTreeItem):
+            deepest = self._row_depth(above) + 1
+        else:
+            deepest = self._row_depth(above)
+        shallowest = min(self._row_depth(below) if below is not None else 0, deepest)
+
+        reference = above if above is not None else below
+        base_x = self.visualItemRect(reference).left() - self._row_depth(reference) * self.indentation()
+        if self.rootIsDecorated():
+            # Columns start at each depth's arrow, so a top-level line spans the full width
+            base_x -= self.indentation()
+        column = (point.x() - base_x) // self.indentation()
+
+        def parent_at(depth: int) -> Optional[QTreeWidgetItem]:
+            parent = above if isinstance(above, DeckTreeItem) else (above.parent() if above else None)
+            while parent is not None and self._row_depth(parent) >= depth:
+                parent = parent.parent()
+            return parent
+
+        def holds_subdecks(parent: Optional[QTreeWidgetItem]) -> bool:
+            return parent is None or (parent.isExpanded() and any(
+                isinstance(parent.child(i), DeckTreeItem) for i in range(parent.childCount())))
+
+        depths = [d for d in range(shallowest, deepest + 1) if holds_subdecks(parent_at(d))]
+        if not depths:
+            return None
+        depth = min(depths, key=lambda d: (abs(d - column), -d))
+        parent = parent_at(depth)
+        new_parent = parent.deck_name if parent is not None else None
+        if inside_dragged(new_parent):
+            return None
+
+        gap_y = self.visualItemRect(below).top() if below is not None else None
+        siblings = (
+            [parent.child(i) for i in range(parent.childCount())] if parent is not None
+            else [self.topLevelItem(i) for i in range(self.topLevelItemCount())]
+        )
+        before_item = None
+        if gap_y is not None and (parent is None or parent.isExpanded()):
+            before_item = next((
+                c for c in siblings
+                if isinstance(c, DeckTreeItem) and not inside_dragged(c.deck_name)
+                and self.visualItemRect(c).top() >= gap_y
+            ), None)
+
+        # Draw the line where the decks will really land, which can differ
+        # from the gap under the cursor (subdecks always follow positions)
+        if before_item is not None:
+            line_y = self.visualItemRect(before_item).top()
+        else:
+            last = self._last_visible_row(parent)
+            line_y = self.visualItemRect(last).bottom() + 1 if last is not None else 2
+
+        return {
+            "mode": "between", "item": parent, "new_parent": new_parent,
+            "before": before_item.deck_name if before_item else None,
+            "line": QPoint(base_x + depth * self.indentation(), line_y),
+        }
+
+    def startDrag(self, supported_actions) -> None:
+        """Drag with a translucent copy of the row and dim the original while dragging.
+
+        Replaces Qt's drag, whose image is the bright selected row. Only moves
+        are offered, so Windows doesn't badge the cursor with a copy "+".
+        """
+        items = [i for i in self.selectedItems() if i.flags() & Qt.ItemIsDragEnabled]
+        if not items:
+            return
+        decks = [i for i in items if isinstance(i, DeckTreeItem)]
+        if decks:
+            items = [i for i in decks if i.deck_name in self._outermost_decks(decks)]
+
+        drag = QDrag(self)
+        drag.setMimeData(self.mimeData(items))
+        pixmap = self._drag_pixmap(items)
+        drag.setPixmap(pixmap)
+        drag.setHotSpot(QPoint(-14, pixmap.height() + 2))
+
+        self._dragged_items = items
+        try:
+            drag.exec(Qt.MoveAction)
+        finally:
+            self._dragged_items = []
+            self._clear_drop_target()
+
+    def _drag_pixmap(self, items: list) -> QPixmap:
+        first = items[0]
+        label = first.text(0)
+        if len(items) > 1:
+            label += f"  +{len(items) - 1}"
+        metrics = self.fontMetrics()
+        bold = QFont(self.font())
+        bold.setBold(isinstance(first, DeckTreeItem))
+        text_width = QFontMetrics(bold).horizontalAdvance(label)
+        icon_size = 16
+        width = 10 + icon_size + 8 + text_width + 12
+        height = max(metrics.height(), icon_size) + 12
+
+        ratio = self.devicePixelRatioF()
+        pixmap = QPixmap(int(width * ratio), int(height * ratio))
+        pixmap.setDevicePixelRatio(ratio)
+        pixmap.fill(Qt.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setOpacity(0.8)
+        painter.setPen(QPen(QColor(137, 180, 250), 1))
+        painter.setBrush(QColor(49, 50, 68))
+        painter.drawRoundedRect(0, 0, width - 1, height - 1, 5, 5)
+        first.icon(0).paint(painter, 10, (height - icon_size) // 2, icon_size, icon_size)
+        painter.setFont(bold)
+        painter.setPen(QColor(205, 214, 244))
+        painter.drawText(10 + icon_size + 8, 0, text_width + 4, height, Qt.AlignVCenter, label)
+        painter.end()
+        return pixmap
 
     def dragMoveEvent(self, event) -> None:
-        """Highlight valid drop targets during drag."""
-        item = self.itemAt(event.position().toPoint())
+        """Show where the drop would land, or refuse it."""
+        cursor = event.position().toPoint()
 
-        # Resolve to deck item
-        target_deck = None
-        if isinstance(item, DeckTreeItem):
-            target_deck = item
-        elif isinstance(item, PositionTreeItem):
-            parent = item.parent()
-            if isinstance(parent, DeckTreeItem):
-                target_deck = parent
-
-        # Clear previous highlight
-        if self._drop_target_item and self._drop_target_item is not target_deck:
-            self._drop_target_item.setBackground(0, QBrush())
-            self._drop_target_item = None
-
-        if target_deck:
-            # Check that we're not dropping onto the same deck
-            source_decks = set()
-            for sel in self.selectedItems():
-                if isinstance(sel, PositionTreeItem):
-                    parent = sel.parent()
-                    if isinstance(parent, DeckTreeItem):
-                        source_decks.add(parent.deck_name)
-
-            if len(source_decks) == 1 and target_deck.deck_name in source_decks:
-                # Dropping back to same deck — don't highlight
+        if event.mimeData().hasFormat(DECK_MIME_TYPE):
+            plan = self._plan_deck_drop(cursor, self._dragged_decks(event))
+            if plan:
+                self._set_drop_target(cursor=cursor, **plan)
+                event.setDropAction(Qt.MoveAction)
+                event.accept()
+            else:
+                self._clear_drop_target()
                 event.ignore()
+            return
+
+        target_deck = self._target_deck_at(cursor)
+        if target_deck:
+            source_decks = {
+                sel.parent().deck_name for sel in self.selectedItems()
+                if isinstance(sel, PositionTreeItem) and isinstance(sel.parent(), DeckTreeItem)
+            }
+            if source_decks != {target_deck.deck_name}:
+                self._set_drop_target("into", target_deck, target_deck.deck_name, cursor=cursor)
+                event.setDropAction(Qt.MoveAction)
+                event.accept()
                 return
 
-            # Highlight target deck
-            target_deck.setBackground(0, QBrush(QColor(137, 180, 250, 38)))
-            self._drop_target_item = target_deck
-            event.accept()
+        self._clear_drop_target()
+        event.ignore()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if not self._dragged_items and self._drop_mode is None:
+            return
+
+        accent = QColor(137, 180, 250)
+        background = QColor(30, 30, 46)
+        width = self.viewport().width()
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        dim = QColor(background)
+        dim.setAlpha(170)
+        for dragged in self._dragged_items:
+            row = self.visualItemRect(dragged)
+            if row.isValid():
+                row.setLeft(0)
+                row.setRight(width - 1)
+                painter.fillRect(row, dim)
+
+        if self._drop_mode is None:
+            painter.end()
+            return
+
+        painter.setPen(QPen(accent, 2))
+        item = self._drop_target_item
+        short = item.deck_name.split("::")[-1].strip() if item else ""
+
+        if self._drop_mode == "into":
+            row = self.visualItemRect(item)
+            row.setLeft(0)
+            row.setRight(width - 1)
+            fill = QColor(accent)
+            fill.setAlpha(60)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(row.adjusted(1, 1, -1, -1), 4, 4)
+            label = f"Move into {short}"
+        elif self._drop_mode == "top":
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(self.viewport().rect().adjusted(1, 1, -2, -2), 6, 6)
+            label = "Move to top level"
         else:
-            event.ignore()
+            x = self._drop_line.x()
+            y = min(max(self._drop_line.y(), 2), self.viewport().height() - 3)
+            # Dark halo keeps the line visible against a selected row's accent fill
+            painter.setPen(QPen(background, 7, Qt.SolidLine, Qt.RoundCap))
+            painter.drawLine(x + 10, y, width - 4, y)
+            painter.setPen(QPen(accent, 3, Qt.SolidLine, Qt.RoundCap))
+            painter.drawLine(x + 10, y, width - 4, y)
+            painter.setPen(QPen(accent, 2))
+            painter.setBrush(background)
+            painter.drawEllipse(QPoint(x + 6, y), 4, 4)
+            label = f"Move into {short}" if item else "Move to top level"
+
+        metrics = painter.fontMetrics()
+        pill = metrics.boundingRect(label).adjusted(-8, -4, 8, 4)
+        pill.moveTopLeft(self._drop_cursor + QPoint(16, 16))
+        if pill.right() > width - 2:
+            pill.moveRight(width - 2)
+        if pill.bottom() > self.viewport().height() - 2:
+            pill.moveBottom(self._drop_cursor.y() - 8)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(accent)
+        painter.drawRoundedRect(pill, 4, 4)
+        painter.setPen(background)
+        painter.drawText(pill, Qt.AlignCenter, label)
+        painter.end()
 
     def dropEvent(self, event) -> None:
-        """Handle drop: move positions to target deck."""
+        """Handle drop: move dragged decks or positions where dragMoveEvent showed."""
         # Use the validated target from dragMoveEvent — re-querying itemAt()
         # can return a different item if Qt's drag machinery shifted the layout
+        mode = self._drop_mode
         target_deck_item = self._drop_target_item
+        new_parent, before = self._drop_parent, self._drop_before
+        # The drop rebuilds the tree, deleting these rows while the drag still runs
+        self._dragged_items = []
+        self._clear_drop_target()
 
-        # Clear highlight
-        if self._drop_target_item:
-            self._drop_target_item.setBackground(0, QBrush())
-            self._drop_target_item = None
-
-        if not event.mimeData().hasFormat(MIME_TYPE):
+        if mode is None:
             event.ignore()
             return
 
-        # Resolve target deck from the stored drop target
-        target_deck_name = None
-        if isinstance(target_deck_item, DeckTreeItem):
-            target_deck_name = target_deck_item.deck_name
+        if event.mimeData().hasFormat(DECK_MIME_TYPE):
+            self._move_decks(self._dragged_decks(event), new_parent, before)
+            event.setDropAction(Qt.MoveAction)
+            event.accept()
+            return
 
-        if not target_deck_name:
+        if not event.mimeData().hasFormat(MIME_TYPE) or target_deck_item is None:
             event.ignore()
             return
+        target_deck_name = target_deck_item.deck_name
 
         # Auto-create the deck if dropping on a virtual (hierarchy-only) node
         if not self.deck_manager.has_deck(target_deck_name):
             self.deck_manager.create_deck(target_deck_name)
             self.deck_structure_changed.emit()
 
-        # Collect selected position items
-        decisions_to_move = []
-        for sel in self.selectedItems():
-            if isinstance(sel, PositionTreeItem):
-                decisions_to_move.append(sel.decision)
-
+        decisions_to_move = [
+            sel.decision for sel in self.selectedItems() if isinstance(sel, PositionTreeItem)
+        ]
         if not decisions_to_move:
             event.ignore()
             return
 
-        # Move in DeckManager
         self.deck_manager.move_decisions(decisions_to_move, target_deck_name)
 
-        # Use CopyAction so Qt's startDrag() doesn't call clearOrRemove()
-        # after we've already rebuilt the tree (which would corrupt it)
-        event.setDropAction(Qt.CopyAction)
+        event.setDropAction(Qt.MoveAction)
         event.accept()
         self.rebuild_tree()
         self.positions_changed.emit()
 
     def dragLeaveEvent(self, event) -> None:
-        """Clear drop target highlight when drag leaves the widget."""
-        if self._drop_target_item:
-            self._drop_target_item.setBackground(0, QBrush())
-            self._drop_target_item = None
+        self._clear_drop_target()
         super().dragLeaveEvent(event)
 
     # -- Context menus --
@@ -646,28 +949,28 @@ class DeckTreeWidget(QTreeWidget):
             menu.addSeparator()
 
         # Move to Deck submenu (only if multiple decks exist)
-        deck_names = self.deck_manager.get_deck_names()
-        if len(deck_names) > 1:
+        deck_items = list(self._iter_deck_items())
+        if len(deck_items) > 1:
             move_menu = QMenu("Move to Deck", self)
             move_menu.setIcon(qta.icon('fa6s.arrow-right', color='#89b4fa'))
+            move_menu.setToolTipsVisible(True)
 
-            # Determine current deck of selected items
-            current_deck = None
-            if selected_items:
-                parent = selected_items[0].parent()
-                if isinstance(parent, DeckTreeItem):
-                    current_deck = parent.deck_name
+            source_decks = {
+                s.parent().deck_name for s in selected_items
+                if isinstance(s.parent(), DeckTreeItem)
+            }
 
-            for deck_name in deck_names:
-                if deck_name == current_deck:
-                    continue
-                display_name = deck_name.split("::")[-1].strip()
+            for deck_item in deck_items:
+                deck_name = deck_item.deck_name
+                depth = deck_name.count("::")
                 action = QAction(
                     qta.icon('fa6s.folder', color='#7f849c'),
-                    display_name,
+                    " " * depth + deck_name.split("::")[-1].strip(),
                     self
                 )
                 action.setToolTip(deck_name)
+                # Kept but disabled, so the indented hierarchy still reads right
+                action.setEnabled(source_decks != {deck_name})
                 action.triggered.connect(
                     lambda checked=False, dn=deck_name: self._move_selected_to_deck(dn)
                 )
@@ -798,6 +1101,31 @@ class DeckTreeWidget(QTreeWidget):
                         f"A deck named \"{new_name.strip()}\" already exists."
                     )
 
+    def _move_decks(self, decks: List[str], new_parent: Optional[str],
+                    before: Optional[str] = None) -> None:
+        """Move decks with their subdecks under new_parent (None = top level), ahead of before."""
+        moved = []
+        failed = []
+        for path in decks:
+            new_path = self.deck_manager.move_deck(path, new_parent, before)
+            if new_path is None:
+                failed.append(path)
+            else:
+                moved.append(new_path)
+
+        if moved:
+            self.rebuild_tree()
+            self._expand_and_select_deck(moved[-1])
+            self.deck_structure_changed.emit()
+
+        if failed:
+            where = f"\"{new_parent}\"" if new_parent else "the top level"
+            names = ", ".join(f"\"{p.rsplit('::', 1)[-1]}\"" for p in failed)
+            silent_messagebox.warning(
+                self, "Move Failed",
+                f"Couldn't move {names}: {where} already has a deck with that name."
+            )
+
     def _delete_deck_dialog(self, deck_item: DeckTreeItem) -> None:
         """Show dialog to delete a deck, optionally moving its positions."""
         deck_name = deck_item.deck_name
@@ -861,6 +1189,10 @@ class DeckTreeWidget(QTreeWidget):
         selected = [s for s in self.selectedItems() if isinstance(s, PositionTreeItem)]
         if not selected:
             return
+
+        if not self.deck_manager.has_deck(target_deck):
+            self.deck_manager.create_deck(target_deck)
+            self.deck_structure_changed.emit()
 
         decisions = [item.decision for item in selected]
         self.deck_manager.move_decisions(decisions, target_deck)

@@ -33,26 +33,67 @@ class DeckManager:
         return True
 
     def rename_deck(self, old_name: str, new_name: str) -> bool:
-        """Rename a deck. Returns False if old doesn't exist or new already taken."""
+        """Rename a deck and its subdecks. Returns False if old doesn't exist or new already taken."""
         new_name = new_name.strip()
         if not new_name or old_name not in self._decks or new_name in self._decks:
             return False
-        if old_name == new_name:
-            return True
+        return self._rename_subtree(old_name, new_name)
 
-        # Rebuild OrderedDict preserving order with new key
-        new_decks: OrderedDict[str, List[Decision]] = OrderedDict()
-        for key, value in self._decks.items():
-            if key == old_name:
-                new_decks[new_name] = value
-            else:
-                new_decks[key] = value
-        self._decks = new_decks
+    def move_deck(self, path: str, new_parent: Optional[str],
+                  before: Optional[str] = None) -> Optional[str]:
+        """Move a deck and its subdecks under new_parent (None = top level).
 
-        # Update default name if it was the default deck
-        if self.default_deck_name == old_name:
-            self.default_deck_name = new_name
+        The deck lands just before its new sibling `before`, or last among its
+        siblings when `before` is None. path may be a hierarchy-only node with
+        no deck of its own, as long as some subdeck lives under it. Returns
+        the new path, or None if nothing lives at path, new_parent or before
+        is inside the moved subtree, or a deck with one of the new names
+        already exists.
+        """
+        if self._in_subtree(new_parent, path) or self._in_subtree(before, path):
+            return None
+        if not self._subtree_names(path):
+            return None
+        leaf = path.rsplit("::", 1)[-1]
+        new_path = f"{new_parent}::{leaf}" if new_parent else leaf
+        if new_path != path and not self._rename_subtree(path, new_path):
+            return None
+        self._place_subtree(new_path, before)
+        return new_path
 
+    def restore_order(self, names: List[str]) -> None:
+        """Order decks as listed in names; decks not listed keep their order, after them."""
+        rank = {name: i for i, name in enumerate(names)}
+        keys = sorted(self._decks, key=lambda k: rank.get(k, len(rank)))
+        self._decks = OrderedDict((k, self._decks[k]) for k in keys)
+
+    @staticmethod
+    def _in_subtree(name: Optional[str], path: str) -> bool:
+        return name is not None and (name == path or name.startswith(path + "::"))
+
+    def _subtree_names(self, path: str) -> List[str]:
+        return [n for n in self._decks if self._in_subtree(n, path)]
+
+    def _place_subtree(self, path: str, before: Optional[str]) -> None:
+        moving = self._subtree_names(path)
+        rest = [k for k in self._decks if k not in moving]
+        index = next(
+            (i for i, k in enumerate(rest) if before is not None and self._in_subtree(k, before)),
+            len(rest)
+        )
+        keys = rest[:index] + moving + rest[index:]
+        self._decks = OrderedDict((k, self._decks[k]) for k in keys)
+
+    def _rename_subtree(self, old_path: str, new_path: str) -> bool:
+        moving = set(self._subtree_names(old_path))
+        renames = {n: new_path + n[len(old_path):] for n in moving}
+        if any(new in self._decks and new not in moving for new in renames.values()):
+            return False
+
+        self._decks = OrderedDict(
+            (renames.get(key, key), value) for key, value in self._decks.items()
+        )
+        self.default_deck_name = renames.get(self.default_deck_name, self.default_deck_name)
         return True
 
     def delete_deck(self, name: str, move_to: Optional[str] = None) -> bool:

@@ -18,7 +18,7 @@ No install? The [web app](https://ankigammon.com/app/) makes the same cards in y
   - AnkiConnect: Push directly to Anki (recommended)
   - APKG: Self-contained package for manual import
 - **Customizable appearance** - 7 color schemes, board orientation (including random), configurable MCQ options (2-10)
-- **Deck tree organization** - Drag-and-drop positions into named decks and subdecks; tree syncs with Anki via AnkiConnect (automatic on startup)
+- **Deck tree organization** - Drag-and-drop positions into named decks and subdecks, and drag decks to reshape the tree; tree syncs with Anki via AnkiConnect (automatic on startup)
 - **Position management** - Multi-select, add notes, preview positions before export
 - **Automatic update notifications** - Get notified when new versions are available
 - **Comments extraction** - Automatically imports comments and notes from XG files (.xg, .xgp), annotations from HedgeHog files (.ogxm), and comments from BGBlitz files (.bgf)
@@ -96,7 +96,7 @@ ankigammon  # Launches the GUI
    - **Import files**: Press Ctrl+O or drag-and-drop files (.xg, .xgp, .ogxm, .bgf, .pos, .mat, .sgf, .txt)
      - For match files: Choose error threshold and which player's mistakes to import
      - Drop files directly onto a deck in the deck tree to import into that deck
-3. **Organize into decks** - Use the deck tree on the left to create named decks/subdecks and drag positions between them. Decks stay expanded or collapsed as you leave them across imports; use the expand/collapse-all buttons above the tree, or right-click a deck to expand or collapse its subdecks. The tree syncs with Anki via AnkiConnect (automatic on startup, or manually via File → Sync Decks from Anki, Ctrl+Shift+D).
+3. **Organize into decks** - Use the deck tree on the left to create named decks/subdecks and drag positions between them. Drag a deck onto another to make it a subdeck (its own subdecks come along), between two decks to reorder it (a line shows where it lands), or onto empty space to make it top-level. Decks stay expanded or collapsed as you leave them across imports; use the expand/collapse-all buttons above the tree, or right-click a deck to expand or collapse its subdecks. The tree syncs with Anki via AnkiConnect (automatic on startup, or manually via File → Sync Decks from Anki, Ctrl+Shift+D).
 4. **Configure settings** - Choose color scheme, board orientation, and export method (Ctrl+,)
 5. **Generate cards** - Click "Generate Cards" (Ctrl+E) to create Anki flashcards
 
